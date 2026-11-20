@@ -18,8 +18,169 @@ _light_digit_re = re.compile(r'\d+')
 path_delimiters = {  # reduced set of delimiters for tokenizing for checking the path-like strings
         ' ', ',', '!', ';', ':',
         '=', '|', '"', "'", '+', '.',
-        '[', ']', '(', ')', '{', '}'
+        '[', ']', '(', ')', '{', '}', '_'
     }
+
+
+def _structure_aware_merge(t1, t2, delimiters):
+    """
+    基于前缀锚定的结构感知合并。
+
+    合并规则：
+    1. 如果 t1 == t2，直接返回。
+    2. 如果已有通配模板能够覆盖另一 Token：
+       - head 存在字母锚点：保留已有模板。
+       - head 不存在字母锚点：退化为 <*>。
+    3. 计算 LCP，提取公共前缀 head。
+    4. head 不包含字母时，直接返回 <*>。
+    5. 计算 LCS，只保留末尾连续的公共结构性分隔符作为 tail。
+    6. middle 不再提取，统一使用 <*>。
+    7. 执行长度检查和覆盖校验，失败则退化为 <*>。
+
+    最终模板形式：
+        head + <*> + tail
+    """
+
+    # ============================================================
+    # 1. 完全相同，直接返回
+    # ============================================================
+    if t1 == t2:
+        return t1
+
+    # ============================================================
+    # 2. 定义覆盖检查
+    # ============================================================
+    def covers(general, specific):
+        pattern = '.*?'.join(
+            re.escape(p) for p in general.split('<*>')
+        )
+        return re.fullmatch(
+            pattern, specific, re.DOTALL
+        ) is not None
+
+    # ============================================================
+    # 3. 已有通配模板覆盖检查
+    # ============================================================
+    for general, specific in ((t1, t2), (t2, t1)):
+
+        if '<*>' in general and covers(general, specific):
+
+            # 只检查第一个 <*> 之前的公共前缀是否存在字母锚点。
+            # 避免保留 <*>:<*>、<*>:foo<*>、<*>e 等无意义结构。
+            existing_head = general.split('<*>', 1)[0]
+
+            if any(ch.isalpha() for ch in existing_head):
+                return general
+
+            return '<*>'
+
+    # ============================================================
+    # 4. 计算最长公共前缀 LCP
+    # ============================================================
+    lcp_len = 0
+
+    for c1, c2 in zip(t1, t2):
+        if c1 != c2:
+            break
+        lcp_len += 1
+
+    # ============================================================
+    # 5. 提取公共前缀 head
+    #    沿用原有逻辑，不修改下划线的处理方式
+    # ============================================================
+    head_end = -1
+
+    for i in range(lcp_len - 1, -1, -1):
+        if t1[i] in delimiters and t1[i] != '_':
+            head_end = i
+            break
+
+    if head_end >= 0:
+
+        for i in range(head_end + 1, lcp_len):
+
+            if t1[i] == '_' and '_' in delimiters:
+
+                if i < lcp_len - 1:
+                    head_end = i
+
+                break
+
+    else:
+
+        for i in range(lcp_len):
+
+            if t1[i] in delimiters:
+                head_end = i
+                break
+
+    head = t1[:head_end + 1]
+
+    # ============================================================
+    # 6. Head 字母锚点门控
+    #    没有字母前缀，不保留任何内部结构
+    # ============================================================
+    if not any(ch.isalpha() for ch in head):
+        return '<*>'
+
+    # ============================================================
+    # 7. 计算最长公共后缀 LCS
+    # ============================================================
+    lcs_len = 0
+
+    for c1, c2 in zip(reversed(t1), reversed(t2)):
+        if c1 != c2:
+            break
+        lcs_len += 1
+
+    # ============================================================
+    # 8. 提取公共后缀 tail
+    #    只保留末尾连续的公共结构性分隔符
+    #    不保留普通字母、数字组成的公共后缀
+    # ============================================================
+    tail = ''
+
+    if lcs_len:
+
+        start = len(t1) - lcs_len
+
+        tail_start = len(t1)
+
+        for i in range(len(t1) - 1, start - 1, -1):
+
+            if t1[i] in delimiters and t1[i] != '_':
+                tail_start = i
+
+            else:
+                break
+
+        if tail_start < len(t1):
+            tail = t1[tail_start:]
+
+    # ============================================================
+    # 9. 长度检查
+    #    head + tail 不应覆盖较短 Token 的全部内容
+    # ============================================================
+    if len(head) + len(tail) >= min(len(t1), len(t2)):
+        return '<*>'
+
+    # ============================================================
+    # 10. 生成最终模板
+    #     middle 不再进行提取，统一泛化为 <*>
+    # ============================================================
+    result = head + '<*>' + tail
+
+    # ============================================================
+    # 11. 覆盖校验
+    #     必须同时覆盖两个原始 Token
+    # ============================================================
+    if not all(
+        covers(result, token)
+        for token in (t1, t2)
+    ):
+        return '<*>'
+
+    return result
 
 
 class Logcluster:
@@ -36,13 +197,9 @@ class Logcluster:
     # Check whether template1 can describe template2 (template2 can be merged into template1)
     @staticmethod
     def templateMatches(template1, template2):
-        # Escape all parts of the template except the <*> placeholders
         parts = re.split(r"<\*>", template1)
-        regex_pattern = ".*?".join(re.escape(part) for part in parts)
-        
-        # Add anchors to ensure the entire template2 string is matched
-        regex_pattern = f"^{regex_pattern}$"
-        return bool(re.fullmatch(regex_pattern, template2, re.DOTALL))
+        pattern = ".*?".join(re.escape(part) for part in parts)
+        return re.fullmatch(f"^{pattern}$", template2, re.DOTALL) is not None
     
     def seqSimilarity(self, seq1, seq2):
         sim = 0
@@ -80,31 +237,11 @@ class Logcluster:
             # Start merging
             for pos, (t1, t2) in enumerate(zip(target, seq)):
                 if t1 != t2:
-                    # Collapse into a variable
-                    # Protect the head and tail for readability
-                    var = '<*>'
-                    head, tail = '', ''
-                    min_length = min(len(t1), len(t2))
-                    for i in range(min_length):
-                        char = t2[i]
-                        if char not in path_delimiters: break
-                        flag = True
-                        if t1[i] != char: 
-                            flag = False
-                            break
-                        if flag: head += char
-                        else: break
-                    for i in range(min_length):
-                        char = t2[-i-1]
-                        if char not in path_delimiters: break
-                        flag = True
-                        if t1[-i-1] != char: 
-                            flag = False
-                            break
-                        if flag: tail = char + tail
-                        else: break
-                    var = head + var + tail
-                    
+                    var = _structure_aware_merge(t1, t2, path_delimiters)
+                    # 下方会更新所有路径，保留的结构也必须覆盖其余历史路径。
+                    for p in self.pathList:
+                        var = _structure_aware_merge(var, p[pos], path_delimiters)
+
                     # Update all lists
                     for p in self.pathList: p[pos] = var
         
@@ -412,7 +549,7 @@ class LogParser:
         # 修改点 1：
         hit_clusters = set()  # 记录本批次涉及的聚类簇，缩小遍历域
 
-        # 预初始化结果列表，支持 CRC32 缓存命中时直接写入
+        # 预初始化结果列表；所有行在批末使用最终模板统一生成输出
         log_templates = [""] * total_lines
         cache_hits = 0
 
@@ -428,6 +565,7 @@ class LogParser:
             if self.use_template_cache:
                 light = _light_digit_re.sub('0', content)
                 light_crc = zlib.crc32(light.encode('utf-8')) & 0xffffffff
+                cached_hit = None
                 cached_clusters = self.light_cache.get(light_crc)
                 if cached_clusters:
                     raw_content = str(content).strip()
@@ -437,17 +575,19 @@ class LogParser:
                             # 快速子串校验：模板中非 <*> 部分必须都出现在原始行中
                             parts = [p for p in templates_c[0].split('<*>') if p]
                             if all(p in raw_content for p in parts):
-                                log_templates[idx] = templates_c[0]
-                                cache_hits += 1
+                                cached_hit = cluster
                                 break
                         else:
                             template_patterns = self._compile_regex_patterns(templates_c)
                             match_idx = self._regex_match_log(raw_content, template_patterns)
                             if match_idx != -1:
-                                log_templates[idx] = templates_c[match_idx]
-                                cache_hits += 1
+                                cached_hit = cluster
                                 break
-                if log_templates[idx]:
+                if cached_hit is not None:
+                    cached_hit.hit_time += 1
+                    cached_hit.logIDL.append(logID)
+                    hit_clusters.add(cached_hit)
+                    cache_hits += 1
                     continue
 
             # Add preprocess
@@ -475,13 +615,9 @@ class LogParser:
                     bucket = self.light_cache.setdefault(light_crc, [])
                     if cached_cluster not in bucket:
                         bucket.append(cached_cluster)
-                    templates_c = cached_cluster.templateList
-                    if len(templates_c) == 1:
-                        log_templates[idx] = templates_c[0]
-                    else:
-                        template_patterns = self._compile_regex_patterns(templates_c)
-                        match_idx = self._regex_match_log(str(content), template_patterns)
-                        log_templates[idx] = templates_c[match_idx] if match_idx != -1 else templates_c[0]
+                    cached_cluster.hit_time += 1
+                    cached_cluster.logIDL.append(logID)
+                    hit_clusters.add(cached_cluster)
                     cache_hits += 1
                     continue
 
@@ -563,23 +699,20 @@ class LogParser:
 
 
         # --- 第三步：重构输出侧，生成并返回模板列表 ---
-        # log_templates 已在循环前预初始化，缓存命中的行已填入模板
+        # 缓存命中行也已登记到簇中，统一使用批末 templateList 输出
 
         for logClust in hit_clusters:
             templates = logClust.templateList
 
             if len(templates) == 1:
                 for logID in logClust.logIDL:
-                    if not log_templates[logID - 1]:
-                        log_templates[logID - 1] = templates[0]
+                    log_templates[logID - 1] = templates[0]
             else:
                 # 调用公共方法生成正则
                 template_patterns = self._compile_regex_patterns(templates)
 
                 for logID in logClust.logIDL:
                     index = logID - 1
-                    if log_templates[index]:
-                        continue
                     content = str(log_list[index])
 
                     # 调用公共方法执行比对
@@ -608,5 +741,3 @@ class LogParser:
             self.save_cache()
 
         return log_templates
-
-
