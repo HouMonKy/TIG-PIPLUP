@@ -19,11 +19,13 @@ regex_match = {
     'size': r'\b\d+\.?\d*\s?([KGTMkgtm]?(B|b)|([KGTMkgtm]))\b',
     'duration': r'\b\<?\d+\s?(sec|s|ms)\b',
     'block': r'blk\_\-?\d+',
-    'numerical': r'(?:\b|(?<=\W)|^)(\-?\+?\d+(?:\.\d+)?|0[Xx][a-fA-F\d]+)(?:\b|(?=\W)|$)|\b[a-fA-F\d]{4,}\b',
+    'numerical': r'[+-]?\b\d+(?:\.\d+)?\b|\b0[Xx][a-fA-F\d]+\b|\b[a-fA-F\d]{4,}\b',
     'time': r'\b\d{2}:\d{2}(:\d{2}|:\d{2},\d+)?\b',
     'date': r'\b(\d{4}-\d{2}-\d{2})|\d{4}/\d{2}/\d{2}\b',
     'url': r'\bhttps?:\/\/(www\.)?[a-zA-Z0-9-]+(\.[a-zA-Z]{2,})+(:[0-9]{1,5})?(\/[^\s]*)?\b',
     'weekday_months': r'\b(%s)\b' % '|'.join(weekday_abb+weekday+month_abb+months),
+    # 连续 Hex Byte 序列：至少 8 个独立的两位十六进制 Token
+    'hex_byte_run': r'(?<!\S)(?:[0-9A-Fa-f]{2}[ \t]+){7,}[0-9A-Fa-f]{2}(?!\S)',
     # CN 新增模式：
     # 1. 日期时间戳：匹配 20250719_154514+0800_1753202726 这种YYYYMMDD_HHMMSS+ (可选)加号及数字 + (可选)下划线及数字格式
     'timestamp_v2': r'\d{8}_\d{6}(\+\d+)?(_\d+)?\b',
@@ -91,7 +93,8 @@ regex_map = {
     'timestamp_v2': 'TIME_TAG_lb',
     'status_pair': 'STATUS_TAG_lb',
     'serial_num': 'SERIAL_TAG_lb',
-    'cid_kv_pairs': 'CID_TAG_lb'
+    'cid_kv_pairs': 'CID_TAG_lb',
+    'hex_byte_run': 'HEX_DUMP_TAG'
 }
 
 # 原版
@@ -102,44 +105,97 @@ regex_map = {
 
 #DME版
 # 两条纯数字规则由 numerical 覆盖；保留定义供显式 use_sequence 使用。
-sequence = ['datetime_full',  'kernel_uptime', 'log_level', 'pid_tid_pair' , 'sn_parentheses', 'step_desc', 'vcontroller_metric', 'fs_init_action', 'url', 'IPv4_port', 'host_port', 'package_host', 'IPv6', 'Mac_address', 'time', 'path', 'block', 'date', 'duration', 'size', 'numerical', 'weekday_months']
+sequence = ['hex_byte_run', 'datetime_full',  'kernel_uptime', 'log_level', 'pid_tid_pair' , 'sn_parentheses', 'step_desc', 'vcontroller_metric', 'fs_init_action', 'url', 'IPv4_port', 'host_port', 'package_host', 'IPv6', 'Mac_address', 'time', 'path', 'block', 'date', 'duration', 'size', 'numerical', 'weekday_months']
 
-def preprocess(log, use_keys=False, estimation_stage=False, use_sequence=sequence, print=False):
+
+def preprocess(log, use_keys=False, estimation_stage=False,
+               use_sequence=sequence, print=False):
+
     matched_types = []
     new_log = log
-    
+
+    def merge_repeated_wildcards(text):
+        # 1. 合并连续的纯通配符，支持多个空格或 Tab
+        # <*> <*> <*>  -> <*>
+        # <*>  <*>    -> <*>
+        text = re.sub(
+            r'(?:<\*>[ \t]*)+<\*>',
+            '<*>',
+            text
+        )
+
+        # 2. 合并日志开头连续的方括号结构
+        # [<*>] [][<*>][<*>] -> [<*>]
+        # [] [] [<*>] -> [<*>]
+        # 只处理日志开头，不影响正文中的正常括号
+        text = re.sub(
+            r'^([ \t]*)(?:\[[ \t]*(?:<\*>[ \t]*)?\][ \t]*){2,}',
+            r'\1[<*>] ',
+            text
+        )
+
+        return text
 
     if estimation_stage:
-        if print: print('原始日志\n', new_log)
+        if print:
+            print('原始日志\n', new_log)
+
         if use_keys:
             # Replace the ones with symbols
             for key in use_sequence:
-                new_log = re.sub(regex_match[key], regex_map[key], new_log)
-                if new_log != log: 
+                new_log = re.sub(
+                    regex_match[key],
+                    regex_map[key],
+                    new_log
+                )
+                if new_log != log:
                     matched_types.append(key)
                     log = new_log
         else:
             # Combine regex patterns into a single pattern
             for key in use_sequence:
-                new_log = re.sub(regex_match[key], '<*>', new_log)
-                if new_log != log: 
+                new_log = re.sub(
+                    regex_match[key],
+                    '<*>',
+                    new_log
+                )
+                if new_log != log:
                     matched_types.append(key)
                     log = new_log
-        # Eliminate repetitive <*>s
-        new_log = re.sub(r'(\<\*\>\s?)+\<\*\>', '<*>', new_log)
-        if print:print('预处理后\n', new_log)
+
+        # Merge repetitive wildcards
+        new_log = merge_repeated_wildcards(new_log)
+
+        if print:
+            print('预处理后\n', new_log)
+
         return new_log, sequence, matched_types
+
     else:
-        if print:print('原始日志\n', new_log)
+        if print:
+            print('原始日志\n', new_log)
+
         if use_keys:
             # Replace the ones with symbols
             for key in use_sequence:
-                new_log = re.sub(regex_match[key], regex_map[key], new_log)
+                new_log = re.sub(
+                    regex_match[key],
+                    regex_map[key],
+                    new_log
+                )
         else:
             # Combine regex patterns into a single pattern
             for key in use_sequence:
-                new_log = re.sub(regex_match[key], '<*>', new_log)
-        # Eliminate repetitive <*>s
-        new_log = re.sub(r'(\<\*\>\s?)+\<\*\>', '<*>', new_log)
-        if print:print('预处理后\n', new_log)
+                new_log = re.sub(
+                    regex_match[key],
+                    '<*>',
+                    new_log
+                )
+
+        # Merge repetitive wildcards
+        new_log = merge_repeated_wildcards(new_log)
+
+        if print:
+            print('预处理后\n', new_log)
+
         return new_log
